@@ -2,6 +2,7 @@
 name of the virtual desktop you're on (Win+Tab desktops like "BSIL Common", "Projects")."""
 import ctypes
 import os
+import threading
 import time
 import uuid
 
@@ -765,8 +766,11 @@ class TaskbarMeter:
                 names, idx = [""], 0
             old = getattr(self, "desk_idx", None)
             tgt = getattr(self, "_target", None)
-            if tgt is not None and idx != tgt and time.monotonic() - getattr(self, "_anim_t0", 0) < getattr(self, "_hold", 0.8):
-                idx = tgt                       # Windows hasn't caught up with the switch yet
+            if tgt is not None:
+                if idx == tgt or time.monotonic() - getattr(self, "_target_t0", 0) > getattr(self, "_hold", 0.8):
+                    self._target = None         # Windows got there (or never will): show what it says from now on
+                else:
+                    idx = tgt                   # Windows hasn't caught up with the switch yet
             self.desk_names = names
             if old is not None and idx != old and not self._animating_to(idx):
                 d, n = old - idx, len(names)
@@ -785,14 +789,27 @@ class TaskbarMeter:
         n = len(names)
         if n < 2:
             return
+        if getattr(self, "_wrapping", False):
+            return                               # still going round from the last time
         new = (idx + step) % n                   # a full circle: after the last comes the first
         if new == idx + step:
             switch_desktop(step)
             self._hold = 0.8
         else:
-            # Windows can't wrap round by itself: go the other way, all the way.
-            switch_desktop(-step, count=n - 1)
-            self._hold = 0.8 + 0.25 * (n - 1)
+            # Windows can't wrap round by itself: go the other way, one desktop at a time, waiting for
+            # each switch to finish (Windows ignores a switch while the previous one is still moving).
+            self._hold = 0.6 + 0.45 * (n - 1)
+            self._wrapping = True
+
+            def go_round():
+                try:
+                    for i in range(n - 1):
+                        switch_desktop(-step)
+                        time.sleep(0.4)
+                finally:
+                    self._wrapping = False
+            threading.Thread(target=go_round, daemon=True).start()
+        self._target_t0 = time.monotonic()
         self.desk_idx = new
         self.desk_text = names[new]
         self._target = new
@@ -801,7 +818,7 @@ class TaskbarMeter:
 
     def _animating_to(self, idx):
         return getattr(self, "_target", None) == idx and \
-            time.monotonic() - getattr(self, "_anim_t0", 0) < max(1.0, getattr(self, "_hold", 0.8) + 0.2)
+            time.monotonic() - getattr(self, "_target_t0", 0) < getattr(self, "_hold", 0.8) + 0.2
 
     def _slide(self, start):
         """Starts a smooth slide: the names start `start` rows away and glide into place."""
