@@ -482,8 +482,11 @@ class TaskbarMeter:
         self.wake = None
         if os.name == "nt":
             import threading
+            self._gen = 0
+            self._beat = time.monotonic()
             threading.Thread(target=self._bt_loop, daemon=True).start()
-            threading.Thread(target=self._run, daemon=True).start()
+            threading.Thread(target=self._run, args=(0,), daemon=True).start()
+            threading.Thread(target=self._watch, daemon=True).start()
 
     # compatibility with the settings page / self-test
     @property
@@ -502,8 +505,74 @@ class TaskbarMeter:
 
     def _log(self, msg):
         self.errors += 1
-        if self.errors <= 3:
+        seen = self.__dict__.setdefault("_said", {})
+        now = time.monotonic()
+        if now - seen.get(msg, -1e9) > 3600:
+            seen[msg] = now
             self._ui(lambda: self.app.log("Taskbar read-out: " + msg))
+
+    # watchdog: if the read-out goes missing, bring it back (and say why in Activity)
+
+    def _watch(self):
+        bad, why, fixes = 0, None, []
+        while not getattr(self.app, "quitting", False):
+            time.sleep(5)
+            try:
+                if not self.wanted():
+                    bad = 0
+                    continue
+                now = time.monotonic()
+                reason = None
+                h = self.hwnd
+                tray = user32.FindWindowW("Shell_TrayWnd", None)
+                if now - self._beat > 20:
+                    reason = "it stopped updating"
+                elif h and self.visible:
+                    bar = _rect(tray)
+                    r = _rect(h)
+                    if not user32.IsWindow(h):
+                        reason = "its window was removed"
+                    elif tray and user32.IsWindowVisible(tray) and not user32.IsWindowVisible(h):
+                        reason = "Windows hid it"
+                    elif self.embedded and (user32.GetParent(h) or 0) != (tray or 0):
+                        reason = "the taskbar was rebuilt"
+                    elif bar and r and (r[2] <= bar[0] or r[0] >= bar[2] or r[3] <= bar[1] or r[1] >= bar[3]
+                                        or r[2] - r[0] < 4):
+                        reason = "it was moved off the taskbar"
+                elif h and not self.visible and now - getattr(self, "_hidden_at", now) > 60:
+                    reason = "it stayed hidden (" + getattr(self, "_hidden_why", "?") + ")"
+                if reason and reason == why:
+                    bad += 1
+                else:
+                    bad = 1 if reason else 0
+                why = reason
+                if bad < 2:
+                    continue
+                if reason.startswith("it stayed hidden"):
+                    self._log(reason)           # just say why; making it again wouldn't change it
+                    bad = -1000
+                    continue
+                bad = 0
+                fixes = [t for t in fixes if now - t < 600] + [now]
+                if self.embedded and len(fixes) >= 3:
+                    self._embed_failed = True       # keeps going missing inside the taskbar: float above it
+                    self._log("kept going missing inside the taskbar, so it now floats just above it")
+                self._log(f"went missing ({reason}); brought it back")
+                self._hidden_at = now
+                if reason == "it stopped updating":
+                    # its thread is stuck (usually waiting on Explorer): start a fresh one
+                    old = h
+                    self._gen += 1
+                    self._beat = now
+                    self.hwnd, self.visible = None, False
+                    if old:
+                        user32.PostMessageW(old, WM_CLOSE, 0, 0)
+                    threading.Thread(target=self._run, args=(self._gen,), daemon=True).start()
+                elif h:
+                    self.visible = False
+                    user32.PostMessageW(h, WM_CLOSE, 0, 0)     # re-created in a moment
+            except Exception as e:
+                self._log("watchdog: " + str(e))
 
     # background: Bluetooth batteries once a minute
 
@@ -532,13 +601,13 @@ class TaskbarMeter:
 
     # the window's own thread
 
-    def _run(self):
+    def _run(self, gen=0):
         """Creates the read-out as part of the taskbar itself (like TrafficMonitor), so it can never be
         covered by it — no blinking when you hover app icons or open the ^ pop-up. If Explorer restarts,
         it's created again."""
         try:
             hinst = kernel32.GetModuleHandleW(None)
-            self._proc = WNDPROC(self._wndproc)       # keep a reference, or Python frees it
+            self._proc = getattr(self, "_proc", None) or WNDPROC(self._wndproc)   # keep a reference, or Python frees it
             wc = WNDCLASSEXW()
             wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
             wc.style = 0x8                            # double-clicks
@@ -550,11 +619,13 @@ class TaskbarMeter:
         except Exception as e:
             self._log(str(e))
             return
-        while not getattr(self.app, "quitting", False):
+        while not getattr(self.app, "quitting", False) and gen == self._gen:
             try:
                 self._run_once(hinst)
             except Exception as e:
                 self._log(str(e))
+            if gen != self._gen:
+                return                                # a fresh thread has taken over
             self.hwnd = None
             self.visible = False
             for _ in range(30):                       # Explorer restarting: try again shortly
@@ -692,6 +763,9 @@ class TaskbarMeter:
             if msg == WM_RBUTTONUP:
                 self._menu(hwnd)
                 return 0
+            if msg == 0x0215 and self.drag:     # WM_CAPTURECHANGED: lost the mouse mid-click
+                self.drag = None
+                return 0
             if msg == WM_DESTROY:
                 user32.PostQuitMessage(0)
                 return 0
@@ -756,6 +830,7 @@ class TaskbarMeter:
     # what's drawn
 
     def _tick(self, read_net=True):
+        self._beat = time.monotonic()
         if read_net:
             up, down = self.net.read()
             self.up_text, self.down_text = "↑: " + speed_text(up), "↓: " + speed_text(down)
@@ -836,7 +911,10 @@ class TaskbarMeter:
             self.anim_off = self._anim_from * (1 - t) ** 3      # ease-out
         self._place()
 
-    def _hide(self):
+    def _hide(self, why="turned off"):
+        if self.visible or getattr(self, "_hidden_why", None) is None:
+            self._hidden_at = time.monotonic()
+            self._hidden_why = why
         if self.visible:
             user32.ShowWindow(self.hwnd, 0)
             self.visible = False
@@ -845,8 +923,11 @@ class TaskbarMeter:
         if not self.hwnd or self.drag:
             return
         if not self.wanted() or getattr(self.app, "quitting", False):
+            self._hidden_at = time.monotonic()
             return self._hide()
         bar, note = taskbar_rects()
+        if bar and note and note[0] < bar[0] + (bar[2] - bar[0]) * 0.4:
+            note = None
         sh = user32.GetSystemMetrics(1)
         away = (not bar or bar[1] >= sh - 2 or not 20 <= bar[3] - bar[1] <= 200 or
                 (not self.embedded and fullscreen_app()))     # (as part of the taskbar, it hides with it)
@@ -857,7 +938,8 @@ class TaskbarMeter:
             if not getattr(self, "_away_since", None):
                 self._away_since = now
             if now - self._away_since > 1.5:
-                return self._hide()
+                return self._hide("taskbar looked hidden: bar=%s screen height=%s" % (bar, sh) if not
+                                  (not self.embedded and fullscreen_app()) else "a full-screen app")
             return
         self._away_since = None
         # Keep a steady position: the tray area briefly changes size while its ^ pop-up opens/closes.
@@ -895,6 +977,7 @@ class TaskbarMeter:
                 user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
             self.visible = True
+            self._hidden_why = None
         elif not self.menu_open and not self.embedded:
             self._raise_if_covered()
 
